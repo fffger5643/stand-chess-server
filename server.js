@@ -156,29 +156,34 @@ function onMsg(c, raw) {
 }
 
 /* ---------- HTTP + upgrade ---------- */
-/* ---------- /tts: нейросетевая озвучка тренера (прокси к Edge TTS; кэш + лимиты) ---------- */
+/* ---------- общие заголовки CORS: на ВСЕХ маршрутах (включая ошибки и 404) ---------- */
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, HEAD, OPTIONS', 'access-control-allow-headers': '*', 'access-control-expose-headers': 'x-tts-source, x-tts-rate' };
+const reply = (res, code, obj, extra) => { if (res.headersSent || res.writableEnded) return; const body = typeof obj === 'string' || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj); res.writeHead(code, Object.assign({ 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }, CORS, extra || {})); res.end(body); };
+
+/* ---------- /tts: озвучка тренера. 1) Edge TTS (мужской нейро-голос, таймаут 2.5 с) → 2) Google Translate TTS (чанки ≤180, таймаут 2.5 с) → 3) мгновенный JSON 502 ---------- */
 const TTS = require('./tts.js'), ttsCache = new Map(), ttsHits = new Map(); let ttsBusy = 0;
+const GOOGLE_RATE = '0.88';   // клиент проигрывает резервный (женский) голос с playbackRate 0.88 и preservesPitch=false — получается ниже, «баритон»
 function handleTts(req, res) {
-  const cors = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS' };
-  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
-  let q; try { q = new URL(req.url, 'http://x').searchParams; } catch (e) { res.writeHead(400, cors); return res.end(); }
+  let q; try { q = new URL(req.url, 'http://x').searchParams; } catch (e) { return reply(res, 400, { error: 'bad_request' }); }
   const lang = q.get('lang') || 'uk', text = String(q.get('text') || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 600);
-  if (!TTS.VOICES[lang] || !text) { res.writeHead(400, cors); return res.end(); }
+  if (!TTS.VOICES[lang] || !text) return reply(res, 400, { error: 'bad_request' });
   const key = lang + '|' + text, hit = ttsCache.get(key), ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').toString().split(',')[0].trim(), now = Date.now();
-  const send = buf => { res.writeHead(200, Object.assign({ 'content-type': 'audio/mpeg', 'content-length': buf.length, 'cache-control': 'public, max-age=86400' }, cors)); res.end(buf); };
+  const send = r => { const ex = { 'content-type': 'audio/mpeg', 'cache-control': 'public, max-age=86400', 'x-tts-source': r.source }; if (r.source === 'google') ex['x-tts-rate'] = GOOGLE_RATE; reply(res, 200, r.buf, ex); };
   if (hit) { ttsCache.delete(key); ttsCache.set(key, hit); return send(hit); }
-  const h = (ttsHits.get(ip) || []).filter(t => now - t < 60000); if (h.length >= 40 || ttsBusy >= 6) { res.writeHead(429, cors); return res.end(); }
+  const h = (ttsHits.get(ip) || []).filter(t => now - t < 60000); if (h.length >= 40 || ttsBusy >= 6) return reply(res, 429, { error: 'rate_limited' });
   h.push(now); ttsHits.set(ip, h); ttsBusy++;
-  TTS.synth(text, lang).then(buf => { if (!buf.length) throw new Error('empty'); ttsCache.set(key, buf); if (ttsCache.size > 300) ttsCache.delete(ttsCache.keys().next().value); send(buf); })
-    .catch(e => { res.writeHead(502, cors); res.end(); }).finally(() => { ttsBusy--; });
+  const dog = setTimeout(() => reply(res, 502, { error: 'tts_unavailable', details: 'watchdog 6s' }), 6000);   // страховка: ответ уйдёт в любом случае
+  TTS.synthSafe(text, lang).then(r => { ttsCache.set(key, r); if (ttsCache.size > 300) ttsCache.delete(ttsCache.keys().next().value); send(r); })
+    .catch(e => reply(res, 502, { error: 'tts_unavailable', details: e.details || String(e && e.message || e) }))
+    .finally(() => { clearTimeout(dog); ttsBusy--; });
 }
 const server = http.createServer((req, res) => {
-  if (req.url.startsWith('/tts')) return handleTts(req, res);
-  if (req.url === '/stats' || req.url === '/health') {
-    res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-    return res.end(JSON.stringify({ online: clients.size, searching: { casual: queues.casual.length, ranked: queues.ranked.length }, games: games.size }));
-  }
-  res.writeHead(404); res.end();
+  const path = String(req.url).split('?')[0];
+  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+  if (path === '/tts') return handleTts(req, res);
+  if (path === '/health') return reply(res, 200, { status: 'ok', uptime: process.uptime(), wsClients: clients.size, games: games.size, searching: { casual: queues.casual.length, ranked: queues.ranked.length }, ttsCache: ttsCache.size });
+  if (path === '/stats') return reply(res, 200, { online: clients.size, searching: { casual: queues.casual.length, ranked: queues.ranked.length }, games: games.size });
+  reply(res, 404, { error: 'not_found' });
 });
 server.on('upgrade', (req, sock) => {
   const key = req.headers['sec-websocket-key']; if (!key || (req.headers.upgrade || '').toLowerCase() !== 'websocket') return sock.destroy();
